@@ -23,16 +23,20 @@ An ESPHome external component that adds MIPI CSI camera support for ESP32-P4 boa
 - ✅ Camera entity visible in HA dashboard
 - ✅ Runtime-adjustable JPEG quality (HA number entity)
 - ✅ Runtime vertical/horizontal flip controls (HA switch entities, software pixel buffer flip)
-- ✅ Software white balance correction (compensates for ISP green Bayer bias)
+- ✅ Working auto exposure and gain for the OV02C10 (exposure in lines, analog gain 1–15.5×, digital up to 62×)
+- ✅ ISP tuning file for `esp_ipa` (auto exposure, white balance, black level, gamma, colour matrix, denoise), replacing the static software white balance
+- ✅ Longer frame (VTS × 4, about 7.5 fps from the sensor) for usable images in a dim room
+- ✅ Runs next to a MIPI DSI display, touch and LVGL on the same board (shared I2C bus via `i2c_id`)
+- ✅ Stream only runs while frames are wanted (API stream, photo or live preview) and stops 5 s later
+- ✅ Live preview callback (raw RGB565) for drawing the camera image in LVGL
 - ✅ Stable streaming at 2fps with no WDT crashes
 
 ## What Needs Work
 
-- 🔧 **Colour accuracy** — software WB gains are static (R×1.3, G×0.9, B×1.3); may need per-environment tuning
+- 🔧 **Colour accuracy** — the ISP tuning values are taken from the SC2336 and set loosely; not calibrated for the OV02C10
 - 🔧 **USB serial stability** — USB_SERIAL_JTAG triggers spurious resets under DMA load; use WiFi/OTA logs instead
 - 🔧 **Flip performance** — software flip processes ~940K pixels per frame; adds ~5ms on P4 360MHz
 - 🔧 **USB serial stability** — USB_SERIAL_JTAG can trigger spurious resets under DMA load (use WiFi logs instead)
-- 🔧 **Coexistence with display** — untested alongside MIPI DSI display (EspControl/LVGL)
 - 🔧 **Memory management** — frame buffers in PSRAM could be better managed
 - 🔧 **Error recovery** — no handling for sensor disconnect/reconnect
 - 🔧 **Multi-resolution support** — currently fixed at sensor default (1288x728)
@@ -155,13 +159,15 @@ All control entities have `entity_category: config` and appear under the device'
 | `jpeg_quality` | `40` | Initial JPEG quality (10–100, higher = better quality) |
 | `vertical_flip` | `false` | Initial vertical flip state |
 | `horizontal_flip` | `false` | Initial horizontal flip state |
+| `i2c_id` | — | Share an existing ESPHome I2C bus with the sensor (needed when touch or other devices use the same pins). Without it `esp_video` opens its own bus |
 | `reset_pin` | — | GPIO for sensor reset (optional) |
 | `power_pin` | — | GPIO for sensor power (optional) |
 
 ## Important Notes
 
-- **Do NOT include `esp_ldo:` in your YAML** — the `esp_video` component manages the MIPI PHY LDO internally
-- **Do NOT include `i2c:` for the camera bus** — `esp_video` manages its own SCCB/I2C for the sensor
+- **`esp_ldo:`** — leave it out for a camera-only build; `esp_video` then powers the MIPI PHY itself. With a MIPI DSI display you need `esp_ldo:` (channel 3, 2.5 V); the component detects it and leaves the LDO alone
+- **`i2c:`** — without `i2c_id`, `esp_video` opens its own bus for the sensor. If touch or other devices are on the same pins (GPIO7/8 on the JC8012P4A1C), define the bus in ESPHome and pass it with `i2c_id`
+- **`CONFIG_LOG_DYNAMIC_LEVEL_CONTROL: "y"` is required** (see `test.yaml`) — otherwise `esp_ipa` floods the log and the board resets
 - **Requires `engineering_sample: true`** for ESP32-P4 rev1.3 boards (most Guition panels)
 - **VFS support must stay enabled** — the video device needs `/dev/video0` filesystem access
 - **USB serial can be unstable** — the P4's USB_SERIAL_JTAG may reset under heavy DMA load; prefer WiFi-based log monitoring once connected

@@ -8,9 +8,14 @@
 #include "esp_err.h"
 #include "esp_log.h"
 #include "esp_video_init.h"
+#include "esp_video_ioctl.h"
 #include "esp_task_wdt.h"
 #include "linux/videodev2.h"
 #include "driver/jpeg_encode.h"
+#include "driver/i2c_master.h"
+#ifdef USE_I2C
+#include "esphome/components/i2c/i2c_bus.h"
+#endif
 
 #include <fcntl.h>
 #include <sys/ioctl.h>
@@ -18,12 +23,23 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "ov02c10.h"
+
+// The OV02C10 driver only registers itself through a linker section. Without a
+// reference the linker drops ov02c10_sensor.c.obj from the library and esp_video
+// finds no sensor (/dev/video0 is missing, VIDIOC_G_FMT fails).
+extern "C" __attribute__((used)) void *const p4_csi_camera_keep_ov02c10 = (void *) &ov02c10_detect;
+
 namespace esphome {
 namespace p4_csi_camera {
 
 static const char *const TAG = "p4_csi_camera";
 
 static constexpr int NUM_FRAME_BUFFERS = 4;
+// How long the stream stays on after the last request for a frame.
+static constexpr uint32_t IDLE_STOP_MS = 5000;
+// After starting, let auto exposure settle before taking a photo.
+static constexpr uint32_t SETTLE_MS = 800;
 static constexpr uint16_t SENSOR_WIDTH = 1928;
 static constexpr uint16_t SENSOR_HEIGHT = 1092;
 
@@ -77,10 +93,29 @@ void P4CSICamera::setup() {
 
   // Step 1: Initialize the video subsystem (handles CSI + ISP + sensor detection)
   esp_video_init_csi_config_t csi_config = {};
-  csi_config.sccb_config.init_sccb = true;  // Let esp_video manage sensor I2C
-  csi_config.sccb_config.i2c_config.port = 0;  // Port 0 - same as where sensor lives
-  csi_config.sccb_config.i2c_config.scl_pin = (gpio_num_t)8;
-  csi_config.sccb_config.i2c_config.sda_pin = (gpio_num_t)7;
+#ifdef USE_I2C
+  if (this->i2c_bus_ != nullptr) {
+    // Share ESPHome's existing bus (touch, audio codec and RTC are on it too).
+    int port = static_cast<i2c::InternalI2CBus *>(this->i2c_bus_)->get_port();
+    i2c_master_bus_handle_t bus_handle = nullptr;
+    esp_err_t berr = i2c_master_get_bus_handle((i2c_port_num_t) port, &bus_handle);
+    if (berr != ESP_OK || bus_handle == nullptr) {
+      ESP_LOGE(TAG, "I2C bus (port %d) not found: %s", port, esp_err_to_name(berr));
+      this->mark_failed();
+      return;
+    }
+    ESP_LOGI(TAG, "  Shared I2C bus, port %d", port);
+    csi_config.sccb_config.init_sccb = false;
+    csi_config.sccb_config.i2c_handle = bus_handle;
+  } else
+#endif
+  {
+    csi_config.sccb_config.init_sccb = true;  // Let esp_video manage sensor I2C
+    csi_config.sccb_config.i2c_config.port = 0;  // Port 0 - same as where sensor lives
+    csi_config.sccb_config.i2c_config.scl_pin = (gpio_num_t)8;
+    csi_config.sccb_config.i2c_config.sda_pin = (gpio_num_t)7;
+  }
+  csi_config.dont_init_ldo = this->extern_ldo_;
   csi_config.sccb_config.freq = 100000;
   csi_config.reset_pin = (gpio_num_t)-1;  // No reset pin
   csi_config.pwdn_pin = (gpio_num_t)-1;   // No power down pin
@@ -207,6 +242,16 @@ void P4CSICamera::setup() {
     return;
   }
   ESP_LOGI(TAG, "Video streaming started!");
+  this->stream_on_ = true;
+  this->stream_started_ = millis();
+  this->last_wanted_ = millis();
+
+  // By default VIDIOC_DQBUF waits for the next frame (up to 130 ms) and blocks
+  // the main loop. With a timeout of 0 it returns at once.
+  struct timeval geen_wachttijd = {};
+  if (ioctl(this->video_fd_, VIDIOC_S_DQBUF_TIMEOUT, &geen_wachttijd) != 0) {
+    ESP_LOGW(TAG, "VIDIOC_S_DQBUF_TIMEOUT failed");
+  }
 
   // Note: Flip/mirror is applied in software during the loop() frame processing.
   // V4L2_CID_VFLIP/HFLIP are not supported by this sensor driver.
@@ -244,30 +289,101 @@ void P4CSICamera::setup() {
   ESP_LOGI(TAG, "Camera initialized successfully! Streaming %dx%d", this->frame_width_, this->frame_height_);
 }
 
-void P4CSICamera::loop() {
-  if (!this->initialized_) return;
+bool P4CSICamera::start_capture_() {
+  // Na STREAMOFF heeft esp_video alle buffers teruggenomen: opnieuw aanbieden.
+  for (int i = 0; i < NUM_FRAME_BUFFERS; i++) this->requeue_(i);
+  int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+  if (ioctl(this->video_fd_, VIDIOC_STREAMON, &type) != 0) {
+    ESP_LOGE(TAG, "VIDIOC_STREAMON failed: errno=%d", errno);
+    return false;
+  }
+  this->stream_on_ = true;
+  this->stream_started_ = millis();
+  this->held_index_ = -1;
+  ESP_LOGI(TAG, "Stream on");
+  return true;
+}
 
-  // Feed watchdog every loop iteration to prevent WDT reset during idle
-  esp_task_wdt_reset();
+void P4CSICamera::stop_capture_() {
+  this->release_preview_(false);
+  int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+  if (ioctl(this->video_fd_, VIDIOC_STREAMOFF, &type) != 0) {
+    ESP_LOGE(TAG, "VIDIOC_STREAMOFF failed: errno=%d", errno);
+    this->last_wanted_ = millis();  // try again later
+    return;
+  }
+  this->stream_on_ = false;
+  ESP_LOGI(TAG, "Stream off");
+}
 
-  uint32_t now = millis();
-  bool needs_image = this->has_requested_image_();
-  bool streaming = this->stream_requesters_ != 0;
-  uint32_t interval = streaming ? this->max_update_interval_ : this->idle_update_interval_;
-
-  if (now - this->last_update_ < interval) return;
-
-  // Dequeue a frame
+void P4CSICamera::requeue_(int index) {
   struct v4l2_buffer buf = {};
   buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
   buf.memory = V4L2_MEMORY_MMAP;
+  buf.index = index;
+  if (ioctl(this->video_fd_, VIDIOC_QBUF, &buf) != 0) {
+    ESP_LOGW(TAG, "VIDIOC_QBUF failed for buf %d: errno=%d", index, errno);
+  }
+}
 
-  if (ioctl(this->video_fd_, VIDIOC_DQBUF, &buf) != 0) {
-    if (errno != EAGAIN) {
-      ESP_LOGW(TAG, "VIDIOC_DQBUF failed: errno=%d", errno);
-    }
+void P4CSICamera::release_preview_(bool requeue) {
+  if (this->held_index_ < 0) return;
+  if (this->preview_cb_) this->preview_cb_(nullptr, 0, 0);
+  if (requeue) this->requeue_(this->held_index_);
+  this->held_index_ = -1;
+}
+
+void P4CSICamera::set_preview(bool on) {
+  if (on == this->preview_) return;
+  this->preview_ = on;
+  this->last_preview_ = 0;
+  if (!on) this->release_preview_(this->stream_on_);
+  ESP_LOGI(TAG, "Live preview %s", on ? "on" : "off");
+}
+
+void P4CSICamera::loop() {
+  if (!this->initialized_) return;
+
+  uint32_t now = millis();
+
+  bool needs_image = this->has_requested_image_();
+  bool streaming = this->stream_requesters_ != 0;
+  bool want = needs_image || streaming || this->preview_;
+  if (want) this->last_wanted_ = now;
+
+  // The stream (sensor, ISP, auto exposure) only runs while someone wants
+  // frames. When idle the camera does nothing.
+  if (!this->stream_on_) {
+    if (!want) return;
+    if (now - this->last_start_try_ < 2000) return;
+    this->last_start_try_ = now;
+    if (!this->start_capture_()) return;
+  } else if (!want) {
+    if (now - this->last_wanted_ > IDLE_STOP_MS) this->stop_capture_();
     return;
   }
+
+  // A photo (single or stream) at max_framerate, and only once exposure has
+  // settled after starting. The live preview may start at once.
+  bool jpeg_due = (needs_image || streaming) && (now - this->last_update_ >= this->max_update_interval_) &&
+                  (now - this->stream_started_ >= SETTLE_MS);
+  bool preview_due = this->preview_ && (now - this->last_preview_ >= this->preview_interval_);
+  if (!jpeg_due && !preview_due) return;
+
+  // Dequeue all ready frames and keep only the newest. DQBUF does not wait
+  // (see setup); no frame ready means: try again next loop.
+  struct v4l2_buffer buf = {};
+  bool have = false;
+  for (int n = 0; n < NUM_FRAME_BUFFERS; n++) {
+    struct v4l2_buffer next = {};
+    next.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    next.memory = V4L2_MEMORY_MMAP;
+    if (ioctl(this->video_fd_, VIDIOC_DQBUF, &next) != 0) break;
+    if (have) this->requeue_(buf.index);
+    buf = next;
+    have = true;
+  }
+  if (!have) return;
 
   uint8_t *frame_data = this->frame_buffers_[buf.index];
   size_t frame_size = buf.bytesused > 0 ? buf.bytesused : this->frame_buf_size_;
@@ -280,26 +396,10 @@ void P4CSICamera::loop() {
     uint16_t *pixels = (uint16_t *)frame_data;
     size_t num_pixels = frame_size / 2;
 
-    // White balance correction
-    for (size_t i = 0; i < num_pixels; i++) {
-      uint16_t px = pixels[i];
-      uint32_t r = (px >> 11) & 0x1F;  // 5 bits
-      uint32_t g = (px >> 5) & 0x3F;   // 6 bits
-      uint32_t b = px & 0x1F;           // 5 bits
-
-      // Boost red and blue to compensate for green Bayer dominance
-      // Gains: R=1.3, G=0.9, B=1.3 (gentle correction preserving brightness)
-      r = (r * 166) >> 7;  // * 1.30
-      g = (g * 115) >> 7;  // * 0.90
-      b = (b * 166) >> 7;  // * 1.30
-
-      // Clamp
-      if (r > 31) r = 31;
-      if (g > 63) g = 63;
-      if (b > 31) b = 31;
-
-      pixels[i] = (r << 11) | (g << 5) | b;
-    }
+    // The software white balance (R x1.3, G x0.9, B x1.3) was removed:
+    // the ISP now handles white balance, exposure and gamma via esp_ipa
+    // (ov02c10_ipa/ov02c10_default.json).
+    (void) num_pixels;
 
     // Software vertical flip (swap rows top-to-bottom)
     if (this->vertical_flip_) {
@@ -326,8 +426,19 @@ void P4CSICamera::loop() {
     }
   }
 
-  // Feed the watchdog before heavy encode operation
-  esp_task_wdt_reset();
+  // Live preview: hold this frame until the next one is there.
+  if (this->preview_) {
+    int old = this->held_index_;
+    this->held_index_ = buf.index;
+    this->last_preview_ = now;
+    if (this->preview_cb_) this->preview_cb_(frame_data, this->frame_width_, this->frame_height_);
+    if (old >= 0) this->requeue_(old);
+  }
+
+  if (!jpeg_due) {
+    if (!this->preview_) this->requeue_(buf.index);
+    return;
+  }
 
   // Encode directly from the V4L2 buffer (hardware JPEG encoder uses DMA, fast)
   jpeg_encode_cfg_t enc_cfg = {};
@@ -343,10 +454,8 @@ void P4CSICamera::loop() {
                                        this->jpeg_out_buf_, this->jpeg_out_buf_size_,
                                        &jpeg_size);
 
-  // Return the buffer after encoding
-  if (ioctl(this->video_fd_, VIDIOC_QBUF, &buf) != 0) {
-    ESP_LOGW(TAG, "VIDIOC_QBUF failed");
-  }
+  // Return the buffer after encoding (the live preview still holds it)
+  if (!this->preview_) this->requeue_(buf.index);
 
   if (err != ESP_OK) {
     ESP_LOGW(TAG, "JPEG encode failed: %s", esp_err_to_name(err));
