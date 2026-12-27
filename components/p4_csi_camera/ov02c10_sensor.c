@@ -34,14 +34,76 @@
  #define OV02C10_SUPPORT_NUM CONFIG_CAMERA_OV02C10_MAX_SUPPORT
  
  static const char *TAG = "ov02c10";
+
+ /*
+  * Exposure and gain.
+  * Registers as in the Linux driver drivers/media/i2c/ov02c10.c:
+  *   0x3501/0x3502  exposure in lines (16 bit)
+  *   0x3508/0x3509  analog gain, 0x0100 = 1x, max 0x0f80 = 15.5x
+  *   0x350a..0x350c digital gain, 0x010000 = 1x
+  * The gain table first goes analog from 1x to 15.5x in steps of 1/16,
+  * then continues digitally up to 62x.
+  */
+ /* Line time = hts / pclk. Measured: 117 frames in 15154 ms at
+    VTS 4656 = 129.5 ms per frame; calculated 130.0 ms. */
+ #define OV02C10_TLINE_NS            27918
+ /*
+  * Longer exposure for a dim room: the number of lines per frame (VTS) times 4.
+  * The frame rate drops from 30 to about 7.5 per second and the longest exposure
+  * rises from 32 to 129 ms, so less gain (noise) is needed. With enough light
+  * the auto exposure picks a short exposure by itself.
+  * Same approach as a "DARK" mode used by others (0x380e/0x380f = 0x1230).
+  */
+ #define OV02C10_VTS_BASE            1164
+ #define OV02C10_VTS_SCALE           4
+ #define OV02C10_VTS                 (OV02C10_VTS_BASE * OV02C10_VTS_SCALE)
+ #define OV02C10_EXP_MIN             4
+ #define OV02C10_EXP_MARGIN          32
+ #define OV02C10_EXP_DEFAULT         1132
+ #define OV02C10_AGAIN_MIN           16
+ #define OV02C10_AGAIN_MAX           248
+ #define OV02C10_AGAIN_COUNT         (OV02C10_AGAIN_MAX - OV02C10_AGAIN_MIN + 1)
+ #define OV02C10_DGAIN_STEPS         48
+ #define OV02C10_GAIN_COUNT          (OV02C10_AGAIN_COUNT + OV02C10_DGAIN_STEPS)
+ #define OV02C10_GAIN_INDEX_DEFAULT  0
+
+ static uint32_t s_ov02c10_gain_map[OV02C10_GAIN_COUNT]; /* total gain x 1000 */
+ static uint32_t s_ov02c10_exposure_val = OV02C10_EXP_DEFAULT;
+ static uint32_t s_ov02c10_gain_index = OV02C10_GAIN_INDEX_DEFAULT;
+
+ static void ov02c10_gain_split(uint32_t index, uint32_t *again, uint32_t *dgain16)
+ {
+     if (index >= OV02C10_GAIN_COUNT) {
+         index = OV02C10_GAIN_COUNT - 1;
+     }
+     if (index < OV02C10_AGAIN_COUNT) {
+         *again = OV02C10_AGAIN_MIN + index;
+         *dgain16 = 16;
+     } else {
+         *again = OV02C10_AGAIN_MAX;
+         *dgain16 = 16 + (index - OV02C10_AGAIN_COUNT + 1);
+     }
+ }
+
+ static void ov02c10_init_gain_map(void)
+ {
+     for (uint32_t i = 0; i < OV02C10_GAIN_COUNT; i++) {
+         uint32_t again, dgain16;
+         ov02c10_gain_split(i, &again, &dgain16);
+         s_ov02c10_gain_map[i] = again * dgain16 * 1000 / 256;
+     }
+ }
  
  static const esp_cam_sensor_isp_info_t ov02c10_isp_info[] = {
      {
          .isp_v1_info = {
              .version = SENSOR_ISP_INFO_VERSION_DEFAULT,
              .pclk = 81666700,
-             .vts = 1164,
+             .vts = OV02C10_VTS,
              .hts = 2280,
+             .tline_ns = OV02C10_TLINE_NS,          /* hts / pclk */
+             .exp_def = OV02C10_EXP_DEFAULT,        /* registers 0x3501/0x3502 in the format table */
+             .gain_def = OV02C10_GAIN_INDEX_DEFAULT,
              .bayer_type = ESP_CAM_SENSOR_BAYER_GBRG,
          }
      },
@@ -77,7 +139,7 @@
          .height = 728,
          .regs = ov02c10_input_24M_MIPI_1lane_raw10_1288x728_30fps,
          .regs_size = ARRAY_SIZE(ov02c10_input_24M_MIPI_1lane_raw10_1288x728_30fps),
-         .fps = 30,
+         .fps = 30 / OV02C10_VTS_SCALE,
          .isp_info = &ov02c10_isp_info[0],
          .mipi_info = {
              .mipi_clk = OV02C10_MIPI_CSI_LINE_RATE_800x640_50FPS,
@@ -251,7 +313,48 @@
      return ov02c10_set_reg_bits(dev->sccb_handle, 0x3820, 1, 1, enable ? 0x01 : 0x00);
  }
  
- static esp_err_t ov02c10_set_AE_target(esp_cam_sensor_device_t *dev, int target)
+ static uint32_t ov02c10_exposure_max(esp_cam_sensor_device_t *dev)
+ {
+     return dev->cur_format->isp_info->isp_v1_info.vts - OV02C10_EXP_MARGIN;
+ }
+
+ static esp_err_t ov02c10_set_exp_val(esp_cam_sensor_device_t *dev, uint32_t val)
+ {
+     uint32_t max = ov02c10_exposure_max(dev);
+     if (val < OV02C10_EXP_MIN) {
+         val = OV02C10_EXP_MIN;
+     } else if (val > max) {
+         val = max;
+     }
+     esp_err_t ret = ov02c10_write(dev->sccb_handle, 0x3501, (val >> 8) & 0xff);
+     ret |= ov02c10_write(dev->sccb_handle, 0x3502, val & 0xff);
+     if (ret == ESP_OK) {
+         s_ov02c10_exposure_val = val;
+     }
+     return ret;
+ }
+
+ static esp_err_t ov02c10_set_gain_index(esp_cam_sensor_device_t *dev, uint32_t index)
+ {
+     uint32_t again, dgain16;
+     if (index >= OV02C10_GAIN_COUNT) {
+         index = OV02C10_GAIN_COUNT - 1;
+     }
+     ov02c10_gain_split(index, &again, &dgain16);
+     uint32_t areg = again << 4;        /* 0x0100 = 1x */
+     uint32_t dreg = dgain16 << 12;     /* 0x010000 = 1x */
+     esp_err_t ret = ov02c10_write(dev->sccb_handle, 0x3508, (areg >> 8) & 0xff);
+     ret |= ov02c10_write(dev->sccb_handle, 0x3509, areg & 0xff);
+     ret |= ov02c10_write(dev->sccb_handle, 0x350a, (dreg >> 16) & 0xff);
+     ret |= ov02c10_write(dev->sccb_handle, 0x350b, (dreg >> 8) & 0xff);
+     ret |= ov02c10_write(dev->sccb_handle, 0x350c, dreg & 0xff);
+     if (ret == ESP_OK) {
+         s_ov02c10_gain_index = index;
+     }
+     return ret;
+ }
+
+ __attribute__((unused)) static esp_err_t ov02c10_set_AE_target(esp_cam_sensor_device_t *dev, int target)
  {
      esp_err_t ret = ESP_OK;
      /* stable in high */
@@ -291,13 +394,19 @@
          break;
      case ESP_CAM_SENSOR_EXPOSURE_VAL:
          qdesc->type = ESP_CAM_SENSOR_PARAM_TYPE_NUMBER;
-         qdesc->number.minimum = 2;
-         qdesc->number.maximum = 235;
+         qdesc->number.minimum = OV02C10_EXP_MIN;
+         qdesc->number.maximum = ov02c10_exposure_max(dev);
          qdesc->number.step = 1;
-         qdesc->default_value = 0;
+         qdesc->default_value = dev->cur_format->isp_info->isp_v1_info.exp_def;
+         break;
+     case ESP_CAM_SENSOR_GAIN:
+         qdesc->type = ESP_CAM_SENSOR_PARAM_TYPE_ENUMERATION;
+         qdesc->enumeration.count = OV02C10_GAIN_COUNT;
+         qdesc->enumeration.elements = s_ov02c10_gain_map;
+         qdesc->default_value = dev->cur_format->isp_info->isp_v1_info.gain_def;
          break;
      default: {
-         ESP_LOGI(TAG, "id=%"PRIx32" is not supported", qdesc->id);
+         ESP_LOGD(TAG, "id=%"PRIx32" is not supported", qdesc->id);
          ret = ESP_ERR_INVALID_ARG;
          break;
      }
@@ -307,7 +416,16 @@
  
  static esp_err_t ov02c10_get_para_value(esp_cam_sensor_device_t *dev, uint32_t id, void *arg, size_t size)
  {
-     return ESP_ERR_NOT_SUPPORTED;
+     switch (id) {
+     case ESP_CAM_SENSOR_EXPOSURE_VAL:
+         *(uint32_t *)arg = s_ov02c10_exposure_val;
+         return ESP_OK;
+     case ESP_CAM_SENSOR_GAIN:
+         *(uint32_t *)arg = s_ov02c10_gain_index;
+         return ESP_OK;
+     default:
+         return ESP_ERR_NOT_SUPPORTED;
+     }
  }
  
  static esp_err_t ov02c10_set_para_value(esp_cam_sensor_device_t *dev, uint32_t id, const void *arg, size_t size)
@@ -328,9 +446,11 @@
          break;
      }
      case ESP_CAM_SENSOR_EXPOSURE_VAL: {
-         int *value = (int *)arg;
- 
-         ret = ov02c10_set_AE_target(dev, *value);
+         ret = ov02c10_set_exp_val(dev, *(uint32_t *)arg);
+         break;
+     }
+     case ESP_CAM_SENSOR_GAIN: {
+         ret = ov02c10_set_gain_index(dev, *(uint32_t *)arg);
          break;
      }
      default: {
@@ -426,7 +546,7 @@
      return vts;
  }
  
- static int ov02c10_get_light_freq(esp_cam_sensor_device_t *dev)
+ __attribute__((unused)) static int ov02c10_get_light_freq(esp_cam_sensor_device_t *dev)
  {
      /* get banding filter value */
      uint8_t temp, temp1;
@@ -457,7 +577,7 @@
      return light_freq;
  }
  
- static esp_err_t ov02c10_set_bandingfilter(esp_cam_sensor_device_t *dev)
+ __attribute__((unused)) static esp_err_t ov02c10_set_bandingfilter(esp_cam_sensor_device_t *dev)
  {
      esp_err_t ret = ESP_OK;
      int prev_sysclk, prev_VTS, prev_HTS;
@@ -511,17 +631,27 @@
      ret = ov02c10_write_array(dev->sccb_handle, (const ov02c10_reginfo_t *)format->regs);
      ESP_RETURN_ON_FALSE(ret == ESP_OK, ret, TAG, "write fmt regs failed");
  
-     ret = ov02c10_set_AE_target(dev, OV02C10_AE_TARGET_DEFAULT);
-     ESP_RETURN_ON_FALSE(ret == ESP_OK, ret, TAG, "set ae target failed");
-     ov02c10_set_bandingfilter(dev);
+     /* The AE target and banding registers (0x3a0f etc.) belong to the OV5647
+        and do not exist on the OV02C10; do not write them. */
+     s_ov02c10_exposure_val = format->isp_info ? format->isp_info->isp_v1_info.exp_def : OV02C10_EXP_DEFAULT;
+     s_ov02c10_gain_index = OV02C10_GAIN_INDEX_DEFAULT;
  
      // stop stream default
      ret = ov02c10_set_stream(dev, 0);
      ESP_RETURN_ON_FALSE(ret == ESP_OK, ret, TAG, "write stream regs failed");
-     ESP_LOGD(TAG, "light freq=0x%x", ov02c10_get_light_freq(dev));
  
      dev->cur_format = format;
- 
+
+     if (format->isp_info && format->isp_info->isp_v1_info.vts == OV02C10_VTS) {
+         /* longer frame: override VTS (the table sets 0x048c) */
+         ret = ov02c10_write(dev->sccb_handle, 0x380e, (OV02C10_VTS >> 8) & 0xff);
+         ret |= ov02c10_write(dev->sccb_handle, 0x380f, OV02C10_VTS & 0xff);
+         ESP_RETURN_ON_FALSE(ret == ESP_OK, ret, TAG, "set vts failed");
+     }
+     ret = ov02c10_set_exp_val(dev, s_ov02c10_exposure_val);
+     ret |= ov02c10_set_gain_index(dev, s_ov02c10_gain_index);
+     ESP_RETURN_ON_FALSE(ret == ESP_OK, ret, TAG, "set default exposure/gain failed");
+
      return ret;
  }
  
@@ -685,6 +815,7 @@
          return NULL;
      }
  
+     ov02c10_init_gain_map();
      dev->name = (char *)OV02C10_SENSOR_NAME;
      dev->sccb_handle = config->sccb_handle;
      dev->xclk_pin = config->xclk_pin;

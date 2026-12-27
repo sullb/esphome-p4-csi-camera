@@ -27,6 +27,13 @@ esp32:
       disable_vfs_support_termios: false
       disable_vfs_support_select: false
       disable_vfs_support_dir: false
+    sdkconfig_options:
+      # Required: esp_ipa logs debug lines for every frame. ESPHome disables the
+      # log level filter by default; without it the log floods and the task
+      # watchdog resets the board.
+      CONFIG_LOG_DYNAMIC_LEVEL_CONTROL: "y"
+      CONFIG_LOG_TAG_LEVEL_IMPL_NONE: "n"
+      CONFIG_LOG_TAG_LEVEL_IMPL_CACHE_AND_LINKED_LIST: "y"
 
 logger:
   hardware_uart: USB_SERIAL_JTAG

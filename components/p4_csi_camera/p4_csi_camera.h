@@ -7,11 +7,17 @@
 #include "esphome/components/camera/camera.h"
 #include "esphome/core/helpers.h"
 
+#include <functional>
 #include <vector>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 
 #include "driver/jpeg_encode.h"
+
+// Forward declaration only: the i2c component is not always present (see USE_I2C in the .cpp).
+namespace esphome::i2c {
+class I2CBus;
+}
 
 namespace esphome {
 namespace p4_csi_camera {
@@ -66,6 +72,8 @@ class P4CSICamera : public camera::Camera {
   void set_reset_pin(int8_t pin) { this->reset_pin_ = pin; }
   void set_power_pin(int8_t pin) { this->power_pin_ = pin; }
   void set_jpeg_quality(uint8_t quality) { this->jpeg_quality_ = quality; }
+  void set_i2c_bus(i2c::I2CBus *bus) { this->i2c_bus_ = bus; }
+  void set_extern_ldo(bool v) { this->extern_ldo_ = v; }
   void set_vertical_flip(bool flip) { this->vertical_flip_ = flip; }
   void set_horizontal_flip(bool flip) { this->horizontal_flip_ = flip; }
 
@@ -90,8 +98,24 @@ class P4CSICamera : public camera::Camera {
   void add_image_callback(std::function<void(std::shared_ptr<camera::CameraImage>)> &&callback);
   camera::CameraImageReader *create_image_reader() override;
 
+  // Live preview for a display (LVGL). While preview is on, the component holds
+  // the newest frame and passes it to the callback (raw RGB565, width, height).
+  // nullptr means the frame is no longer valid. Everything runs in the main loop,
+  // so LVGL may draw the frame directly.
+  void set_preview(bool on);
+  bool get_preview() const { return this->preview_; }
+  void set_preview_interval(uint32_t ms) { this->preview_interval_ = ms; }
+  void set_preview_callback(std::function<void(const uint8_t *, uint16_t, uint16_t)> &&cb) {
+    this->preview_cb_ = std::move(cb);
+  }
+  bool is_streaming() const { return this->stream_on_; }
+
  protected:
   bool has_requested_image_() const;
+  bool start_capture_();
+  void stop_capture_();
+  void requeue_(int index);
+  void release_preview_(bool requeue);
 
   // Configuration
   uint8_t data_lanes_{2};
@@ -102,6 +126,8 @@ class P4CSICamera : public camera::Camera {
   uint8_t jpeg_quality_{40};
   bool vertical_flip_{false};
   bool horizontal_flip_{false};
+  i2c::I2CBus *i2c_bus_{nullptr};
+  bool extern_ldo_{false};
 
   // V4L2 video device
   int video_fd_{-1};
@@ -123,6 +149,17 @@ class P4CSICamera : public camera::Camera {
   uint8_t single_requesters_{0};
   uint8_t stream_requesters_{0};
   uint64_t last_update_{0};
+
+  // Stream only runs while someone wants frames
+  bool stream_on_{false};
+  uint32_t stream_started_{0};
+  uint32_t last_wanted_{0};
+  uint32_t last_start_try_{0};
+  bool preview_{false};
+  int held_index_{-1};
+  uint32_t last_preview_{0};
+  uint32_t preview_interval_{250};
+  std::function<void(const uint8_t *, uint16_t, uint16_t)> preview_cb_;
 
   // Callbacks
   CallbackManager<void(std::shared_ptr<camera::CameraImage>)> new_image_callback_{};
