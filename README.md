@@ -212,6 +212,7 @@ This component would not exist without the work of:
 - **[p1ngb4ck](https://github.com/p1ngb4ck/unofficial_guition_esp32p4_repo)** — Unofficial Guition ESP32-P4 schematics and ESPHome examples.
 - **[jtenniswood / EspControl](https://github.com/jtenniswood/espcontrol)** — Device configuration and ESP32-P4 board setup reference.
 - **[katzrydz](https://community.home-assistant.io/t/jc8012p4a1-guition-esp32-p4-esp32-c6/939971)** — HA Community thread with early ESP32-P4 camera/audio exploration.
+- **[stiensnet-beep](https://github.com/stiensnet-beep)** - Working OV02C10 exposure/gain, esp_ipa tuning, and support for running alongside a DSI display (#1).
 - **[Espressif](https://github.com/espressif/esp-video-components)** — The `esp_video`, `esp_cam_sensor`, and `esp_ipa` components.
 - **Linux kernel OV02C10 driver** (`drivers/media/i2c/ov02c10.c`, Copyright Intel Corporation, GPL-2.0) — Register init sequences referenced during early development.
 - **[anton-malakhov/esphome_webcam](https://github.com/anton-malakhov/esphome_webcam)** — USB webcam ESPHome component whose camera API implementation pattern we followed.
