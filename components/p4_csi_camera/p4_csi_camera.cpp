@@ -89,7 +89,7 @@ P4CSICamera::P4CSICamera() { global_p4_csi_camera = this; }
 void P4CSICamera::setup() {
   ESP_LOGI(TAG, "Setting up ESP32-P4 CSI Camera (OV02C10) via esp_video...");
   ESP_LOGI(TAG, "  Data lanes: %d", this->data_lanes_);
-  ESP_LOGI(TAG, "  Max update interval: %d ms", this->max_update_interval_);
+  ESP_LOGI(TAG, "  Max update interval: %u ms", (unsigned) this->max_update_interval_);
 
   // Step 1: Initialize the video subsystem (handles CSI + ISP + sensor detection)
   esp_video_init_csi_config_t csi_config = {};
@@ -159,8 +159,8 @@ void P4CSICamera::setup() {
     return;
   }
 
-  ESP_LOGI(TAG, "Default format: %dx%d, pixfmt=0x%08x",
-           fmt.fmt.pix.width, fmt.fmt.pix.height, fmt.fmt.pix.pixelformat);
+  ESP_LOGI(TAG, "Default format: %ux%u, pixfmt=0x%08x",
+           (unsigned) fmt.fmt.pix.width, (unsigned) fmt.fmt.pix.height, (unsigned) fmt.fmt.pix.pixelformat);
 
   // Log the pixel format as a FourCC string for readability
   char fourcc[5] = {};
@@ -182,8 +182,8 @@ void P4CSICamera::setup() {
     fourcc[1] = (fmt.fmt.pix.pixelformat >> 8) & 0xFF;
     fourcc[2] = (fmt.fmt.pix.pixelformat >> 16) & 0xFF;
     fourcc[3] = (fmt.fmt.pix.pixelformat >> 24) & 0xFF;
-    ESP_LOGI(TAG, "Actual format after S_FMT: %dx%d, pixfmt='%s' (0x%08x)",
-             fmt.fmt.pix.width, fmt.fmt.pix.height, fourcc, fmt.fmt.pix.pixelformat);
+    ESP_LOGI(TAG, "Actual format after S_FMT: %ux%u, pixfmt='%s' (0x%08x)",
+             (unsigned) fmt.fmt.pix.width, (unsigned) fmt.fmt.pix.height, fourcc, (unsigned) fmt.fmt.pix.pixelformat);
   }
 
   this->frame_width_ = fmt.fmt.pix.width;
@@ -465,7 +465,7 @@ void P4CSICamera::loop() {
   this->jpeg_buffer_.length = (size_t)jpeg_size;
   this->last_update_ = now;
 
-  ESP_LOGD(TAG, "Frame: %dx%d, JPEG: %d bytes", this->frame_width_, this->frame_height_, jpeg_size);
+  ESP_LOGD(TAG, "Frame: %dx%d, JPEG: %u bytes", this->frame_width_, this->frame_height_, (unsigned) jpeg_size);
 
   if (needs_image || streaming) {
     uint8_t requesters = this->single_requesters_ | this->stream_requesters_;
@@ -485,7 +485,7 @@ void P4CSICamera::dump_config() {
   ESP_LOGCONFIG(TAG, "ESP32-P4 CSI Camera (OV02C10):");
   ESP_LOGCONFIG(TAG, "  Resolution: %dx%d", this->frame_width_, this->frame_height_);
   ESP_LOGCONFIG(TAG, "  Data Lanes: %d", this->data_lanes_);
-  ESP_LOGCONFIG(TAG, "  Max Update Interval: %d ms", this->max_update_interval_);
+  ESP_LOGCONFIG(TAG, "  Max Update Interval: %u ms", (unsigned) this->max_update_interval_);
   ESP_LOGCONFIG(TAG, "  Initialized: %s", this->initialized_ ? "YES" : "NO");
 }
 
