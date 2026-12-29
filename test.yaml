@@ -10,9 +10,8 @@ substitutions:
 esphome:
   name: ${name}
   friendly_name: ${friendly_name}
-  platformio_options:
-    build_flags:
-      - "-Wno-deprecated-declarations"
+  build_flags:
+    - "-Wno-deprecated-declarations"
 
 esp32:
   variant: esp32p4
@@ -52,7 +51,6 @@ esp32_hosted:
   d1_pin: GPIO15
   d2_pin: GPIO16
   d3_pin: GPIO17
-  active_high: true
 
 wifi:
   ssid: !secret wifi_ssid

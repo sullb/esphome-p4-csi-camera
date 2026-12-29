@@ -11,19 +11,7 @@
 #define CONFIG_CAMERA_OV02C10_CSI_LINESYNC_ENABLE 0
 #define CONFIG_CAMERA_OV02C10_MIPI_IF_FORMAT_INDEX_DAFAULT 0
 
-// Register definitions that the driver expects from the header
-#ifndef OV02C10_REG_END
-#define OV02C10_REG_END 0xFFFF
-#endif
+// OV02C10_REG_END/DELAY/SENSOR_ID_* come from ov02c10_regs.h
 
-#ifndef OV02C10_REG_DELAY
-#define OV02C10_REG_DELAY 0xFFFE
-#endif
 
-#ifndef OV02C10_REG_SENSOR_ID_H
-#define OV02C10_REG_SENSOR_ID_H 0x300A
-#endif
 
-#ifndef OV02C10_REG_SENSOR_ID_L
-#define OV02C10_REG_SENSOR_ID_L 0x300B
-#endif
